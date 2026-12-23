@@ -17,6 +17,7 @@ pub struct Config {
     pub mode: String, // window | tray | scheduler
     pub interval_hours: u64,
     pub include_prereleases: bool,
+    pub skip_error_repos: bool,
     pub check_on_start: bool,
     pub close_to_tray: bool,
     pub minimize_to_tray: bool,
@@ -39,6 +40,7 @@ impl Default for Config {
             mode: "window".into(),
             interval_hours: 6,
             include_prereleases: false,
+            skip_error_repos: false,
             check_on_start: false,
             close_to_tray: false,
             minimize_to_tray: false,
@@ -365,15 +367,34 @@ pub fn infer_repo_name(url: &str) -> String {
     }
 }
 
-pub fn format_repo_name(name: &str, url: &str) -> String {
-    let base = if name.trim().is_empty() {
+fn strip_source_label(name: &str, url: &str) -> String {
+    let trimmed = name.trim();
+    let label = source_label(url);
+    if label.is_empty() {
+        return trimmed.to_string();
+    }
+    let suffix = format!(" ({label})");
+    if trimmed.len() >= suffix.len() && trimmed.ends_with(&suffix) {
+        trimmed[..trimmed.len() - suffix.len()].trim_end().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Normalizes a name for storage: trims, drops a trailing source label
+/// matching the url, and infers a name from the url when nothing remains.
+pub fn normalize_repo_name(name: &str, url: &str) -> String {
+    let base = strip_source_label(name, url);
+    if base.is_empty() {
         infer_repo_name(url)
     } else {
-        name.trim().to_string()
-    };
-    if base.ends_with(')') && base.contains('(') {
-        return base;
+        base
     }
+}
+
+/// Full name for display: stored base name + " (source)" derived from the url.
+pub fn display_repo_name(name: &str, url: &str) -> String {
+    let base = normalize_repo_name(name, url);
     let label = source_label(url);
     if label.is_empty() {
         base
@@ -459,7 +480,7 @@ pub fn load_config() -> Result<Config, String> {
                 .map_err(|e| format!("config.json: {e}"))?;
             let mut changed = false;
             for r in &mut cfg.repos {
-                let formatted = format_repo_name(&r.name, &r.url);
+                let formatted = normalize_repo_name(&r.name, &r.url);
                 if r.name != formatted {
                     r.name = formatted;
                     changed = true;
@@ -546,7 +567,7 @@ pub fn add(name: &str, url: &str) -> Result<(), String> {
     if c.repos.iter().any(|r| r.url == url) {
         return Err(tr(&i18n, &c.lang, "err_duplicate").into());
     }
-    let full_name = format_repo_name(name, url);
+    let full_name = normalize_repo_name(name, url);
     c.repos.push(Repo {
         name: full_name,
         url: url.into(),
@@ -565,7 +586,7 @@ pub fn edit_repo(old_url: &str, new_name: &str, new_url: &str) -> Result<(), Str
     if clean_url != old_url && c.repos.iter().any(|r| r.url == clean_url) {
         return Err(tr(&i18n, &c.lang, "err_duplicate").into());
     }
-    let formatted_name = format_repo_name(new_name, clean_url);
+    let formatted_name = normalize_repo_name(new_name, clean_url);
     if let Some(repo) = c.repos.iter_mut().find(|r| r.url == old_url) {
         repo.name = formatted_name;
         repo.url = clean_url.to_string();
@@ -588,7 +609,7 @@ pub fn edit_repo(old_url: &str, new_name: &str, new_url: &str) -> Result<(), Str
 pub fn export_repos_text(c: &Config) -> String {
     c.repos
         .iter()
-        .map(|r| format!("{} | {}", r.name, r.url))
+        .map(|r| format!("{} | {}", display_repo_name(&r.name, &r.url), r.url))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -613,7 +634,7 @@ pub fn import_repos_text(raw: &str) -> Result<usize, String> {
             let u = r.url.trim().trim_end_matches('/');
             if u.starts_with("http") && !c.repos.iter().any(|ex| ex.url == u) {
                 c.repos.push(Repo {
-                    name: format_repo_name(&r.name, u),
+                    name: normalize_repo_name(&r.name, u),
                     url: u.to_string(),
                     kind: r.kind,
                 });
@@ -634,7 +655,7 @@ pub fn import_repos_text(raw: &str) -> Result<usize, String> {
             let u = url_part.trim_end_matches('/');
             if u.starts_with("http") && !c.repos.iter().any(|ex| ex.url == u) {
                 c.repos.push(Repo {
-                    name: format_repo_name(name_part, u),
+                    name: normalize_repo_name(name_part, u),
                     url: u.to_string(),
                     kind: None,
                 });
@@ -928,6 +949,7 @@ fn check_one_repo(
     log: &mut Vec<String>,
 ) {
     let no_rel_msg = tr(i18n, lang, "err_no_releases");
+    let shown = display_repo_name(&repo.name, &repo.url);
     match detect(repo, pre, i18n, lang) {
         Ok(mut r) => {
             let prev = state.get(&repo.url).cloned();
@@ -943,14 +965,14 @@ fn check_one_repo(
                     r.status = "new".into();
                     log.push(format!(
                         "{}: {} {}{} ({} {o})",
-                        repo.name,
+                        shown,
                         tr(i18n, lang, "log_new_release"),
                         r.tag,
                         pre_suffix,
                         tr(i18n, lang, "log_was")
                     ));
                     send_release_notification(
-                        &format!("{}: {}{}", repo.name, r.tag, pre_suffix),
+                        &format!("{}: {}{}", shown, r.tag, pre_suffix),
                         &r.link,
                     );
                 }
@@ -962,7 +984,7 @@ fn check_one_repo(
                     };
                     log.push(format!(
                         "{}: {} ({}{})",
-                        repo.name,
+                        shown,
                         tr(i18n, lang, "log_unchanged"),
                         r.tag,
                         pre_suffix
@@ -972,7 +994,7 @@ fn check_one_repo(
                     r.status = "ok".into();
                     log.push(format!(
                         "{}: {} {}{}",
-                        repo.name,
+                        shown,
                         tr(i18n, lang, "log_added"),
                         r.tag,
                         pre_suffix
@@ -985,7 +1007,7 @@ fn check_one_repo(
             let is_empty = e == no_rel_msg;
             log.push(format!(
                 "{}: {}: {e}",
-                repo.name,
+                shown,
                 tr(i18n, lang, "log_error")
             ));
             let entry = state.entry(repo.url.clone()).or_default();
@@ -1010,7 +1032,12 @@ pub fn check() -> Vec<String> {
     let mut log = vec![];
     let now_short = Local::now().format("%d.%m %H:%M").to_string();
 
+    let mut skipped = 0usize;
     for repo in &c.repos {
+        if c.skip_error_repos && effective_status(state.get(&repo.url)) == "error" {
+            skipped += 1;
+            continue;
+        }
         check_one_repo(
             repo,
             c.include_prereleases,
@@ -1020,6 +1047,9 @@ pub fn check() -> Vec<String> {
             &mut state,
             &mut log,
         );
+    }
+    if skipped > 0 {
+        log.push(format!("{}: {}", tr(&i18n, lang, "log_skipped_errors"), skipped));
     }
 
     let time = Local::now().format("%d.%m.%Y %H:%M").to_string();

@@ -13,11 +13,11 @@
   "logs_width": 340.0,
   "repos": [
     {
-      "name": "VILauncher (GitHub)",
+      "name": "VILauncher",
       "url": "https://github.com/dazacode/vilauncher"
     },
     {
-      "name": "VILauncher (GTA HUB)",
+      "name": "VILauncher",
       "url": "https://git.gtahub.st/github/dazacode--vilauncher"
     }
   ]

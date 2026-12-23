@@ -302,6 +302,7 @@ impl App {
         c.interval_hours = draft.interval_hours;
         c.check_on_start = draft.check_on_start;
         c.include_prereleases = draft.include_prereleases;
+        c.skip_error_repos = draft.skip_error_repos;
         c.close_to_tray = draft.close_to_tray;
         c.minimize_to_tray = draft.minimize_to_tray;
         c.clear_logs_on_exit = draft.clear_logs_on_exit;
@@ -426,7 +427,8 @@ impl App {
                 if q.is_empty() {
                     return true;
                 }
-                r.name.to_lowercase().contains(&q) || r.url.to_lowercase().contains(&q)
+                core::display_repo_name(&r.name, &r.url).to_lowercase().contains(&q)
+                    || r.url.to_lowercase().contains(&q)
             })
             .map(|(i, _)| i)
             .collect();
@@ -434,10 +436,12 @@ impl App {
         match self.cfg.sort_by.as_str() {
             "added_desc" => items.reverse(),
             "name" => items.sort_by(|&a, &b| {
-                self.cfg.repos[a]
-                    .name
+                core::display_repo_name(&self.cfg.repos[a].name, &self.cfg.repos[a].url)
                     .to_lowercase()
-                    .cmp(&self.cfg.repos[b].name.to_lowercase())
+                    .cmp(
+                        &core::display_repo_name(&self.cfg.repos[b].name, &self.cfg.repos[b].url)
+                            .to_lowercase(),
+                    )
             }),
             "status_ok" => items.sort_by(|&a, &b| {
                 let ra = &self.cfg.repos[a];
@@ -445,7 +449,11 @@ impl App {
                 let sa = Self::status_rank_ok_first(core::effective_status(self.state.get(&ra.url)));
                 let sb = Self::status_rank_ok_first(core::effective_status(self.state.get(&rb.url)));
                 sa.cmp(&sb)
-                    .then_with(|| ra.name.to_lowercase().cmp(&rb.name.to_lowercase()))
+                    .then_with(|| {
+                        core::display_repo_name(&ra.name, &ra.url)
+                            .to_lowercase()
+                            .cmp(&core::display_repo_name(&rb.name, &rb.url).to_lowercase())
+                    })
             }),
             "status_err" => items.sort_by(|&a, &b| {
                 let ra = &self.cfg.repos[a];
@@ -455,7 +463,11 @@ impl App {
                 let sb =
                     Self::status_rank_err_first(core::effective_status(self.state.get(&rb.url)));
                 sa.cmp(&sb)
-                    .then_with(|| ra.name.to_lowercase().cmp(&rb.name.to_lowercase()))
+                    .then_with(|| {
+                        core::display_repo_name(&ra.name, &ra.url)
+                            .to_lowercase()
+                            .cmp(&core::display_repo_name(&rb.name, &rb.url).to_lowercase())
+                    })
             }),
             "source" => items.sort_by(|&a, &b| {
                 let ra = &self.cfg.repos[a];
@@ -463,7 +475,11 @@ impl App {
                 let la = core::source_label(&ra.url).to_lowercase();
                 let lb = core::source_label(&rb.url).to_lowercase();
                 la.cmp(&lb)
-                    .then_with(|| ra.name.to_lowercase().cmp(&rb.name.to_lowercase()))
+                    .then_with(|| {
+                        core::display_repo_name(&ra.name, &ra.url)
+                            .to_lowercase()
+                            .cmp(&core::display_repo_name(&rb.name, &rb.url).to_lowercase())
+                    })
             }),
             "release_newest" => items.sort_by(|&a, &b| {
                 let ra = &self.cfg.repos[a];
@@ -480,7 +496,9 @@ impl App {
                     (Some(x), Some(y)) => y.cmp(&x),
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => ra.name.to_lowercase().cmp(&rb.name.to_lowercase()),
+                    (None, None) => core::display_repo_name(&ra.name, &ra.url)
+                        .to_lowercase()
+                        .cmp(&core::display_repo_name(&rb.name, &rb.url).to_lowercase()),
                 }
             }),
             _ => {}
@@ -593,6 +611,10 @@ impl eframe::App for App {
                         .hint_text(name_hint)
                         .desired_width(170.0),
                 );
+                let add_label = core::source_label(&self.url);
+                if !add_label.is_empty() {
+                    ui.label(egui::RichText::new(format!("({add_label})")).weak());
+                }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.url)
                         .hint_text(url_hint)
@@ -780,7 +802,7 @@ impl eframe::App for App {
                         let is_hovered = self.hovered_repo_url.as_deref() == Some(r.url.as_str());
 
                         let row_resp = ui.horizontal(|ui| {
-                            ui.hyperlink_to(&r.name, &r.url);
+                            ui.hyperlink_to(core::display_repo_name(&r.name, &r.url), &r.url);
 
                             if let Some(rel) = rel_opt {
                                 if !rel.tag.is_empty() {

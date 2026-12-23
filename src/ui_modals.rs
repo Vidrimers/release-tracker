@@ -311,6 +311,12 @@ impl App {
                     &mut d.include_prereleases,
                     core::tr(&self.i18n, &d.lang, "include_prereleases"),
                 );
+                let skip_hint = core::tr(&self.i18n, &d.lang, "skip_error_repos_hint");
+                ui.checkbox(
+                    &mut d.skip_error_repos,
+                    core::tr(&self.i18n, &d.lang, "skip_error_repos"),
+                )
+                .on_hover_text(skip_hint);
                 ui.checkbox(
                     &mut d.close_to_tray,
                     core::tr(&self.i18n, &d.lang, "close_to_tray"),
@@ -486,11 +492,17 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut edit_name)
-                        .hint_text(&name_hint)
-                        .desired_width(340.0),
-                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut edit_name)
+                            .hint_text(&name_hint)
+                            .desired_width(340.0),
+                    );
+                    let label = core::source_label(&edit_url);
+                    if !label.is_empty() {
+                        ui.label(egui::RichText::new(format!("({label})")).weak());
+                    }
+                });
                 ui.add(
                     egui::TextEdit::singleline(&mut edit_url)
                         .hint_text(&url_hint)
@@ -525,7 +537,7 @@ impl App {
             .repos
             .iter()
             .find(|r| r.url == url)
-            .map(|r| r.name.clone())
+            .map(|r| core::display_repo_name(&r.name, &r.url))
             .unwrap_or_else(|| url.clone());
         let Some(rel) = self.state.get(&url).cloned() else {
             self.changelog_url = None;
