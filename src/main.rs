@@ -6,7 +6,6 @@ mod ui_modals;
 
 use eframe::egui;
 use std::{
-    cmp::Ordering,
     path::PathBuf,
     process::Command,
     sync::mpsc,
@@ -22,19 +21,21 @@ pub fn version() -> &'static str {
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let candidates = [
-        ("win_segoe_sym", r"C:\Windows\Fonts\seguisym.ttf"),
-        ("win_segoe_ui", r"C:\Windows\Fonts\segoeui.ttf"),
+        r"C:\Windows\Fonts\seguisym.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ];
-    for (name, path) in candidates {
-        if let Ok(data) = std::fs::read(path) {
+    for (idx, path) in candidates.iter().enumerate() {
+        if let Ok(bytes) = std::fs::read(path) {
+            let name = format!("sys_fallback_{idx}");
             fonts
                 .font_data
-                .insert(name.to_owned(), egui::FontData::from_owned(data));
+                .insert(name.clone(), egui::FontData::from_owned(bytes));
             if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                list.push(name.to_owned());
+                list.push(name.clone());
             }
             if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                list.push(name.to_owned());
+                list.push(name);
             }
         }
     }
@@ -150,7 +151,7 @@ fn apply(c: &core::Config, i18n: &core::I18nMap) -> Result<(), String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RepoFilter {
+enum RepoFilter {
     All,
     NewOnly,
     ErrorsOnly,
@@ -167,48 +168,49 @@ pub struct App {
     pub name: String,
     pub url: String,
     pub search: String,
-    pub filter: RepoFilter,
+    filter: RepoFilter,
     pub page: usize,
     pub draft: Option<core::Config>,
-    pub mode_help_open: bool,
+    pub github: String,
+    pub gitlab: String,
+    pub loaded: Instant,
+    pub hidden: bool,
+    pub last_win_size: [f32; 2],
+    pub last_logs_width: f32,
+    pub layout_dirty_since: Option<Instant>,
     pub editing: Option<(String, String, String)>,
     pub changelog_url: Option<String>,
     pub import_export_open: bool,
+    pub mode_help_open: bool,
     pub import_buf: String,
     pub import_status: String,
     pub download_job: Option<mpsc::Receiver<(String, String, Result<PathBuf, String>)>>,
     pub downloading_asset: Option<(String, String)>,
     pub last_download_status: Option<(String, String, Result<PathBuf, String>)>,
-    pub github: String,
-    pub gitlab: String,
-    pub loaded: Instant,
-    pub hidden: bool,
-    pub exit_cleaned: bool,
-    pub last_win_size: [f32; 2],
-    pub last_logs_width: f32,
-    pub layout_dirty_since: Option<Instant>,
+    pub hovered_repo_url: Option<String>,
     #[cfg(windows)]
     pub icon_applied: bool,
 }
 
 impl App {
-    pub fn new() -> Self {
+    fn new() -> Self {
         let i18n = core::load_i18n();
         let (cfg, init_err) = match core::load_config() {
             Ok(c) => (c, None),
             Err(e) => (Default::default(), Some(e)),
         };
-        let mut log = core::load_logs();
         if let Some(e) = init_err {
-            log.push(e);
+            core::append_logs(std::slice::from_ref(&e));
         }
+        let log = core::load_logs();
         let delay = if cfg.check_on_start {
             0
         } else {
             cfg.interval_hours.max(1) * 3600
         };
-        let last_win_size = [cfg.window_width, cfg.window_height];
-        let last_logs_width = cfg.logs_width;
+        let win_w = cfg.window_width;
+        let win_h = cfg.window_height;
+        let logs_w = cfg.logs_width;
         Self {
             next: Instant::now() + Duration::from_secs(delay),
             cfg,
@@ -223,23 +225,23 @@ impl App {
             filter: RepoFilter::All,
             page: 0,
             draft: None,
-            mode_help_open: false,
+            github: String::new(),
+            gitlab: String::new(),
+            loaded: Instant::now(),
+            hidden: false,
+            last_win_size: [win_w, win_h],
+            last_logs_width: logs_w,
+            layout_dirty_since: None,
             editing: None,
             changelog_url: None,
             import_export_open: false,
+            mode_help_open: false,
             import_buf: String::new(),
             import_status: String::new(),
             download_job: None,
             downloading_asset: None,
             last_download_status: None,
-            github: String::new(),
-            gitlab: String::new(),
-            loaded: Instant::now(),
-            hidden: false,
-            exit_cleaned: false,
-            last_win_size,
-            last_logs_width,
-            layout_dirty_since: None,
+            hovered_repo_url: None,
             #[cfg(windows)]
             icon_applied: false,
         }
@@ -255,60 +257,41 @@ impl App {
     }
 
     pub fn push_info_log(&mut self, msg: String) {
-        core::append_logs(&[msg]);
+        core::append_logs(std::slice::from_ref(&msg));
         self.log = core::load_logs();
     }
 
-    pub fn start(&mut self, ctx: &egui::Context) {
-        if self.job.is_some() {
-            return;
-        }
+    fn start(&mut self, ctx: &egui::Context) {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
-        self.checking_url = None;
         std::thread::spawn(move || {
             let _ = tx.send(core::check());
             ctx.request_repaint();
         });
+        self.checking_url = None;
         self.job = Some(rx);
         self.next = Instant::now() + Duration::from_secs(self.cfg.interval_hours.max(1) * 3600);
     }
 
-    pub fn start_single(&mut self, ctx: &egui::Context, url: String) {
-        if self.job.is_some() {
-            return;
-        }
+    fn start_single(&mut self, ctx: &egui::Context, target_url: String) {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
-        let url_clone = url.clone();
-        self.checking_url = Some(url);
+        let url_clone = target_url.clone();
         std::thread::spawn(move || {
             let _ = tx.send(core::check_single(&url_clone));
             ctx.request_repaint();
         });
+        self.checking_url = Some(target_url);
         self.job = Some(rx);
     }
 
     pub fn reload(&mut self) {
         match core::load_config() {
-            Ok(c) => {
-                self.cfg.repos = c.repos;
-                self.cfg.lang = c.lang;
-                self.cfg.mode = c.mode;
-                self.cfg.interval_hours = c.interval_hours;
-                self.cfg.include_prereleases = c.include_prereleases;
-                self.cfg.check_on_start = c.check_on_start;
-                self.cfg.close_to_tray = c.close_to_tray;
-                self.cfg.minimize_to_tray = c.minimize_to_tray;
-                self.cfg.token_source = c.token_source;
-                self.cfg.sort_by = c.sort_by;
-                self.cfg.ask_download_dir = c.ask_download_dir;
-                self.cfg.download_dir = c.download_dir;
-                self.cfg.clear_logs_on_exit = c.clear_logs_on_exit;
-            }
-            Err(e) => self.log.push(e),
+            Ok(c) => self.cfg = c,
+            Err(e) => self.push_info_log(e),
         }
         self.state = core::load_state();
+        self.log = core::load_logs();
         self.loaded = Instant::now();
     }
 
@@ -321,10 +304,10 @@ impl App {
         c.include_prereleases = draft.include_prereleases;
         c.close_to_tray = draft.close_to_tray;
         c.minimize_to_tray = draft.minimize_to_tray;
+        c.clear_logs_on_exit = draft.clear_logs_on_exit;
         c.token_source = draft.token_source.clone();
         c.ask_download_dir = draft.ask_download_dir;
         c.download_dir = draft.download_dir.trim().to_string();
-        c.clear_logs_on_exit = draft.clear_logs_on_exit;
         core::save_config(&c)?;
         for (key, value) in [
             ("GITHUB_TOKEN", &mut self.github),
@@ -341,25 +324,16 @@ impl App {
         Ok(())
     }
 
-    fn flush_layout(&mut self) {
-        if self.layout_dirty_since.take().is_some() {
-            core::save_layout(
-                self.last_win_size[0],
-                self.last_win_size[1],
-                self.last_logs_width,
-            );
-        }
-    }
-
-    fn handle_exit_cleanup(&mut self) {
-        if self.exit_cleaned {
-            return;
-        }
-        self.exit_cleaned = true;
-        self.flush_layout();
-        if self.cfg.clear_logs_on_exit {
-            core::clear_logs();
-            self.log.clear();
+    fn flush_layout_if_needed(&mut self, force: bool) {
+        if let Some(since) = self.layout_dirty_since {
+            if force || since.elapsed() >= Duration::from_millis(800) {
+                core::save_layout(
+                    self.last_win_size[0],
+                    self.last_win_size[1],
+                    self.last_logs_width,
+                );
+                self.layout_dirty_since = None;
+            }
         }
     }
 
@@ -374,17 +348,16 @@ impl App {
             )
         });
         if close {
-            self.flush_layout();
+            self.flush_layout_if_needed(true);
+            if self.cfg.clear_logs_on_exit && !self.cfg.close_to_tray {
+                core::clear_logs();
+            }
         }
         let by_close = close && self.cfg.close_to_tray;
         let by_minimize = minimized && self.cfg.minimize_to_tray;
         if !by_close && !by_minimize {
-            if close {
-                self.handle_exit_cleanup();
-            }
             return;
         }
-        self.flush_layout();
         match std::env::current_exe().and_then(|exe| Command::new(exe).arg("tray").spawn()) {
             Ok(_) => {
                 self.hidden = true;
@@ -399,8 +372,8 @@ impl App {
         }
     }
 
-    fn sort_label_for<'a>(&'a self, key: &str) -> &'a str {
-        match key {
+    fn sort_label<'a>(&'a self, sort_by: &str) -> &'a str {
+        match sort_by {
             "added_desc" => self.t("sort_added_desc"),
             "name" => self.t("sort_name"),
             "status_ok" => self.t("sort_status_ok"),
@@ -411,7 +384,7 @@ impl App {
         }
     }
 
-    fn status_rank_ok(status: &str) -> u8 {
+    fn status_rank_ok_first(status: &str) -> u8 {
         match status {
             "new" => 0,
             "ok" => 1,
@@ -422,7 +395,7 @@ impl App {
         }
     }
 
-    fn status_rank_err(status: &str) -> u8 {
+    fn status_rank_err_first(status: &str) -> u8 {
         match status {
             "error" => 0,
             "empty" => 1,
@@ -433,66 +406,68 @@ impl App {
         }
     }
 
-    fn ordered_repo_indices(&self) -> Vec<usize> {
-        let query = self.search.trim().to_lowercase();
+    fn filtered_sorted_indices(&self) -> Vec<usize> {
+        let q = self.search.trim().to_lowercase();
         let mut items: Vec<usize> = self
             .cfg
             .repos
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                if !query.is_empty()
-                    && !r.name.to_lowercase().contains(&query)
-                    && !r.url.to_lowercase().contains(&query)
-                {
-                    return false;
-                }
                 let st = core::effective_status(self.state.get(&r.url));
-                match self.filter {
+                let pass_filter = match self.filter {
                     RepoFilter::All => true,
                     RepoFilter::NewOnly => st == "new",
                     RepoFilter::ErrorsOnly => st == "error" || st == "empty",
+                };
+                if !pass_filter {
+                    return false;
                 }
+                if q.is_empty() {
+                    return true;
+                }
+                r.name.to_lowercase().contains(&q) || r.url.to_lowercase().contains(&q)
             })
-            .map(|(idx, _)| idx)
+            .map(|(i, _)| i)
             .collect();
 
         match self.cfg.sort_by.as_str() {
             "added_desc" => items.reverse(),
-            "name" => items.sort_by(|&ia, &ib| {
-                self.cfg.repos[ia]
+            "name" => items.sort_by(|&a, &b| {
+                self.cfg.repos[a]
                     .name
                     .to_lowercase()
-                    .cmp(&self.cfg.repos[ib].name.to_lowercase())
+                    .cmp(&self.cfg.repos[b].name.to_lowercase())
             }),
-            "status_ok" => items.sort_by(|&ia, &ib| {
-                let ra = &self.cfg.repos[ia];
-                let rb = &self.cfg.repos[ib];
-                let sa = Self::status_rank_ok(core::effective_status(self.state.get(&ra.url)));
-                let sb = Self::status_rank_ok(core::effective_status(self.state.get(&rb.url)));
+            "status_ok" => items.sort_by(|&a, &b| {
+                let ra = &self.cfg.repos[a];
+                let rb = &self.cfg.repos[b];
+                let sa = Self::status_rank_ok_first(core::effective_status(self.state.get(&ra.url)));
+                let sb = Self::status_rank_ok_first(core::effective_status(self.state.get(&rb.url)));
                 sa.cmp(&sb)
                     .then_with(|| ra.name.to_lowercase().cmp(&rb.name.to_lowercase()))
             }),
-            "status_err" => items.sort_by(|&ia, &ib| {
-                let ra = &self.cfg.repos[ia];
-                let rb = &self.cfg.repos[ib];
-                let sa = Self::status_rank_err(core::effective_status(self.state.get(&ra.url)));
-                let sb = Self::status_rank_err(core::effective_status(self.state.get(&rb.url)));
+            "status_err" => items.sort_by(|&a, &b| {
+                let ra = &self.cfg.repos[a];
+                let rb = &self.cfg.repos[b];
+                let sa =
+                    Self::status_rank_err_first(core::effective_status(self.state.get(&ra.url)));
+                let sb =
+                    Self::status_rank_err_first(core::effective_status(self.state.get(&rb.url)));
                 sa.cmp(&sb)
                     .then_with(|| ra.name.to_lowercase().cmp(&rb.name.to_lowercase()))
             }),
-            "source" => items.sort_by(|&ia, &ib| {
-                let ra = &self.cfg.repos[ia];
-                let rb = &self.cfg.repos[ib];
-                let src_a = core::source_label(&ra.url).to_lowercase();
-                let src_b = core::source_label(&rb.url).to_lowercase();
-                src_a
-                    .cmp(&src_b)
+            "source" => items.sort_by(|&a, &b| {
+                let ra = &self.cfg.repos[a];
+                let rb = &self.cfg.repos[b];
+                let la = core::source_label(&ra.url).to_lowercase();
+                let lb = core::source_label(&rb.url).to_lowercase();
+                la.cmp(&lb)
                     .then_with(|| ra.name.to_lowercase().cmp(&rb.name.to_lowercase()))
             }),
-            "release_newest" => items.sort_by(|&ia, &ib| {
-                let ra = &self.cfg.repos[ia];
-                let rb = &self.cfg.repos[ib];
+            "release_newest" => items.sort_by(|&a, &b| {
+                let ra = &self.cfg.repos[a];
+                let rb = &self.cfg.repos[b];
                 let ta = self
                     .state
                     .get(&ra.url)
@@ -502,9 +477,9 @@ impl App {
                     .get(&rb.url)
                     .and_then(|r| core::parse_published_ts(&r.published_at));
                 match (ta, tb) {
-                    (Some(a), Some(b)) => b.cmp(&a),
-                    (Some(_), None) => Ordering::Less,
-                    (None, Some(_)) => Ordering::Greater,
+                    (Some(x), Some(y)) => y.cmp(&x),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
                     (None, None) => ra.name.to_lowercase().cmp(&rb.name.to_lowercase()),
                 }
             }),
@@ -512,14 +487,20 @@ impl App {
         }
         items
     }
+
+    fn has_any_new(&self) -> bool {
+        self.cfg
+            .repos
+            .iter()
+            .any(|r| core::effective_status(self.state.get(&r.url)) == "new")
+    }
 }
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if !self.hidden {
-            self.handle_exit_cleanup();
-        } else {
-            self.flush_layout();
+        self.flush_layout_if_needed(true);
+        if self.cfg.clear_logs_on_exit {
+            core::clear_logs();
         }
     }
 
@@ -530,20 +511,16 @@ impl eframe::App for App {
             self.icon_applied = true;
         }
 
-        let screen_rect = ctx.screen_rect();
-        if screen_rect.width() > 100.0 && screen_rect.height() > 100.0 {
-            let cur_w = screen_rect.width().round();
-            let cur_h = screen_rect.height().round();
-            if (cur_w - self.last_win_size[0]).abs() >= 2.0
-                || (cur_h - self.last_win_size[1]).abs() >= 2.0
+        if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+            let w = rect.width();
+            let h = rect.height();
+            if w >= 480.0
+                && h >= 300.0
+                && ((w - self.last_win_size[0]).abs() > 1.0
+                    || (h - self.last_win_size[1]).abs() > 1.0)
             {
-                self.last_win_size = [cur_w, cur_h];
+                self.last_win_size = [w, h];
                 self.layout_dirty_since = Some(Instant::now());
-            }
-        }
-        if let Some(dirty_at) = self.layout_dirty_since {
-            if dirty_at.elapsed() >= Duration::from_millis(800) {
-                self.flush_layout();
             }
         }
 
@@ -566,6 +543,7 @@ impl eframe::App for App {
         if self.loaded.elapsed() >= Duration::from_secs(30) {
             self.reload();
         }
+        self.flush_layout_if_needed(false);
         ctx.request_repaint_after(Duration::from_secs(30));
 
         self.settings(ctx);
@@ -575,12 +553,6 @@ impl eframe::App for App {
         self.import_export_window(ctx);
         self.window_buttons(ctx);
 
-        let has_any_new = self
-            .state
-            .iter()
-            .any(|(k, v)| k != "last_check" && v.status == "new");
-
-        // Верхняя панель управления
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -598,10 +570,10 @@ impl eframe::App for App {
                     self.draft = Some(self.cfg.clone());
                 }
                 if ui.button(self.t("import_export")).clicked() {
-                    self.import_status.clear();
                     self.import_export_open = true;
+                    self.import_status.clear();
                 }
-                if has_any_new && ui.button(self.t("mark_all_read")).clicked() {
+                if self.has_any_new() && ui.button(self.t("mark_all_read")).clicked() {
                     core::clear_all_new_flags();
                     self.reload();
                 }
@@ -619,12 +591,12 @@ impl eframe::App for App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.name)
                         .hint_text(name_hint)
-                        .desired_width(180.0),
+                        .desired_width(170.0),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.url)
                         .hint_text(url_hint)
-                        .desired_width(380.0),
+                        .desired_width(370.0),
                 );
                 if ui.button(self.t("add")).clicked() {
                     match core::add(&self.name, &self.url) {
@@ -642,11 +614,10 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
 
-        // Правая колонка: логи
-        let max_logs_w = (screen_rect.width() - 340.0).max(200.0);
+        let max_logs_w = (ctx.screen_rect().width() - 320.0).max(200.0);
         let logs_resp = egui::SidePanel::right("logs_panel")
             .resizable(true)
-            .default_width(self.last_logs_width.clamp(200.0, max_logs_w))
+            .default_width(self.cfg.logs_width)
             .min_width(200.0)
             .max_width(max_logs_w)
             .show(ctx, |ui| {
@@ -672,15 +643,14 @@ impl eframe::App for App {
                     });
             });
 
-        let cur_logs_w = logs_resp.response.rect.width().round();
-        if cur_logs_w >= 200.0 && (cur_logs_w - self.last_logs_width).abs() >= 2.0 {
-            self.last_logs_width = cur_logs_w;
+        let current_logs_w = logs_resp.response.rect.width();
+        if current_logs_w >= 150.0 && (current_logs_w - self.last_logs_width).abs() > 1.0 {
+            self.last_logs_width = current_logs_w;
             self.layout_dirty_since = Some(Instant::now());
         }
 
-        // Левая колонка: репозитории с пагинацией, поиском, фильтрами и сортировкой
         egui::CentralPanel::default().show(ctx, |ui| {
-            let ordered_indices = self.ordered_repo_indices();
+            let ordered_indices = self.filtered_sorted_indices();
             let filtered_total = ordered_indices.len();
             let total_all = self.cfg.repos.len();
             let total_pages = filtered_total.div_ceil(PAGE_SIZE).max(1);
@@ -688,13 +658,9 @@ impl eframe::App for App {
                 self.page = total_pages - 1;
             }
 
-            let header_text = if filtered_total == total_all {
-                format!("{} ({total_all})", self.t("repos_header"))
-            } else {
-                format!("{} ({filtered_total}/{total_all})", self.t("repos_header"))
-            };
-            let sort_label = self.t("sort_label").to_string();
-            let sort_opts = [
+            let cur_sort = self.cfg.sort_by.clone();
+            let cur_sort_label = self.sort_label(&cur_sort).to_string();
+            let sort_options = [
                 ("added_asc", self.t("sort_added_asc").to_string()),
                 ("added_desc", self.t("sort_added_desc").to_string()),
                 ("name", self.t("sort_name").to_string()),
@@ -703,113 +669,98 @@ impl eframe::App for App {
                 ("source", self.t("sort_source").to_string()),
                 ("release_newest", self.t("sort_release_newest").to_string()),
             ];
-            let mut selected_sort = self.cfg.sort_by.clone();
-            let selected_sort_text = self.sort_label_for(&selected_sort).to_string();
-            let page_text = format!(
-                "{} {} {} {}",
-                self.t("page"),
-                self.page + 1,
-                self.t("of"),
-                total_pages
-            );
-            let mut next_page = self.page;
+            let mut selected_sort = cur_sort.clone();
+            let page_str = self.t("page").to_string();
+            let of_str = self.t("of").to_string();
+            let repos_hdr = self.t("repos_header").to_string();
 
             ui.horizontal(|ui| {
-                ui.heading(header_text);
-                ui.add_space(6.0);
-                egui::ComboBox::from_id_salt("repos_sort_combo")
-                    .selected_text(selected_sort_text)
-                    .width(195.0)
-                    .show_ui(ui, |ui| {
-                        for (key, label) in &sort_opts {
-                            ui.selectable_value(&mut selected_sort, key.to_string(), label);
-                        }
-                    })
-                    .response
-                    .on_hover_text(sort_label);
-
-                if filtered_total > PAGE_SIZE {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(next_page + 1 < total_pages, egui::Button::new("➡"))
-                            .clicked()
-                        {
-                            next_page += 1;
-                        }
-                        ui.label(page_text);
-                        if ui
-                            .add_enabled(next_page > 0, egui::Button::new("⬅"))
-                            .clicked()
-                        {
-                            next_page -= 1;
-                        }
-                    });
+                if filtered_total == total_all {
+                    ui.heading(format!("{repos_hdr} ({total_all})"));
+                } else {
+                    ui.heading(format!("{repos_hdr} ({filtered_total}/{total_all})"));
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if filtered_total > PAGE_SIZE {
+                        if ui
+                            .add_enabled(self.page + 1 < total_pages, egui::Button::new("➡"))
+                            .clicked()
+                        {
+                            self.page += 1;
+                        }
+                        ui.label(format!(
+                            "{page_str} {} {of_str} {total_pages}",
+                            self.page + 1
+                        ));
+                        if ui
+                            .add_enabled(self.page > 0, egui::Button::new("⬅"))
+                            .clicked()
+                        {
+                            self.page -= 1;
+                        }
+                    }
+
+                    egui::ComboBox::from_id_salt("repo_sort_combo")
+                        .selected_text(cur_sort_label)
+                        .width(195.0)
+                        .show_ui(ui, |ui| {
+                            for (key, label) in &sort_options {
+                                ui.selectable_value(&mut selected_sort, (*key).to_string(), label);
+                            }
+                        });
+                });
             });
 
-            self.page = next_page;
-            if selected_sort != self.cfg.sort_by {
+            if selected_sort != cur_sort {
                 self.cfg.sort_by = selected_sort.clone();
                 self.page = 0;
                 core::save_sort_by(&selected_sort);
             }
 
-            // Поиск и быстрые фильтры
-            let prev_search = self.search.clone();
+            let filter_all_lbl = self.t("filter_all").to_string();
+            let filter_new_lbl = self.t("filter_new").to_string();
+            let filter_err_lbl = self.t("filter_errors").to_string();
             let search_hint = self.t("search_hint").to_string();
-            let f_all = self.t("filter_all").to_string();
-            let f_new = self.t("filter_new").to_string();
-            let f_err = self.t("filter_errors").to_string();
+
             ui.horizontal(|ui| {
+                let prev_search = self.search.clone();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text(search_hint)
-                        .desired_width(170.0),
+                        .hint_text(&search_hint)
+                        .desired_width(180.0),
                 );
                 if !self.search.is_empty() && ui.small_button("✕").clicked() {
                     self.search.clear();
                 }
-                if ui
-                    .selectable_label(self.filter == RepoFilter::All, f_all)
-                    .clicked()
-                {
-                    self.filter = RepoFilter::All;
+                if self.search != prev_search {
                     self.page = 0;
                 }
-                if ui
-                    .selectable_label(self.filter == RepoFilter::NewOnly, f_new)
-                    .clicked()
-                {
-                    self.filter = RepoFilter::NewOnly;
-                    self.page = 0;
-                }
-                if ui
-                    .selectable_label(self.filter == RepoFilter::ErrorsOnly, f_err)
-                    .clicked()
-                {
-                    self.filter = RepoFilter::ErrorsOnly;
+
+                let prev_filter = self.filter;
+                ui.selectable_value(&mut self.filter, RepoFilter::All, &filter_all_lbl);
+                ui.selectable_value(&mut self.filter, RepoFilter::NewOnly, &filter_new_lbl);
+                ui.selectable_value(&mut self.filter, RepoFilter::ErrorsOnly, &filter_err_lbl);
+                if self.filter != prev_filter {
                     self.page = 0;
                 }
             });
-            if self.search != prev_search {
-                self.page = 0;
-            }
             ui.separator();
 
             let start = self.page * PAGE_SIZE;
             let end = (start + PAGE_SIZE).min(filtered_total);
-            let page_indices: Vec<usize> = ordered_indices[start..end].to_vec();
+            let page_slice: Vec<usize> = ordered_indices[start..end].to_vec();
 
             let del_label = self.t("delete").to_string();
-            let edit_hint = self.t("edit_hint").to_string();
             let check_one_hint = self.t("check_one_hint").to_string();
+            let edit_hint = self.t("edit_hint").to_string();
             let st_pending = self.t("status_pending").to_string();
             let st_ok = self.t("status_ok").to_string();
             let st_new = self.t("status_new").to_string();
             let st_empty = self.t("status_empty").to_string();
             let st_error = self.t("status_error").to_string();
-            let released_hint_prefix = self.t("released_at_hint").to_string();
-            let pre_badge_label = self.t("prerelease_badge").to_string();
+            let released_hint = self.t("released_at_hint").to_string();
+            let pre_badge = self.t("prerelease_badge").to_string();
+            let changelog_hint = self.t("changelog_title").to_string();
             let lang = self.cfg.lang.clone();
 
             egui::ScrollArea::vertical()
@@ -818,151 +769,136 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     let mut remove_url: Option<String> = None;
                     let mut single_check_url: Option<String> = None;
-                    let mut edit_target: Option<(String, String, String)> = None;
-                    let mut open_changelog_for: Option<String> = None;
-                    let is_busy = self.job.is_some();
+                    let mut edit_target: Option<(String, String)> = None;
+                    let mut open_changelog: Option<String> = None;
+                    let mut next_hovered: Option<String> = None;
+                    let any_job_running = self.job.is_some();
 
-                    for idx in page_indices {
-                        let r_name = self.cfg.repos[idx].name.clone();
-                        let r_url = self.cfg.repos[idx].url.clone();
-                        let rel_opt = self.state.get(&r_url).cloned();
+                    for idx in page_slice {
+                        let r = &self.cfg.repos[idx];
+                        let rel_opt = self.state.get(&r.url);
+                        let is_hovered = self.hovered_repo_url.as_deref() == Some(r.url.as_str());
 
-                        ui.horizontal(|ui| {
-                            ui.hyperlink_to(&r_name, &r_url);
+                        let row_resp = ui.horizontal(|ui| {
+                            ui.hyperlink_to(&r.name, &r.url);
 
-                            if let Some(ref rel) = rel_opt {
+                            if let Some(rel) = rel_opt {
                                 if !rel.tag.is_empty() {
-                                    let is_new = rel.status == "new";
-                                    let tag_text = if is_new {
-                                        egui::RichText::new(&rel.tag)
-                                            .strong()
-                                            .color(egui::Color32::from_rgb(76, 195, 102))
-                                    } else {
-                                        egui::RichText::new(&rel.tag)
-                                    };
-                                    let link_resp = ui.link(tag_text);
-                                    if link_resp.clicked() {
-                                        if is_new {
-                                            core::clear_new_flag(&r_url);
-                                            if let Some(st_mut) = self.state.get_mut(&r_url) {
-                                                st_mut.status = "ok".into();
-                                            }
+                                    if ui
+                                        .link(&rel.tag)
+                                        .on_hover_text(&changelog_hint)
+                                        .clicked()
+                                    {
+                                        open_changelog = Some(r.url.clone());
+                                        if rel.status == "new" {
+                                            core::clear_new_flag(&r.url);
                                         }
-                                        open_changelog_for = Some(r_url.clone());
                                     }
-
                                     if rel.is_prerelease {
                                         ui.label(
-                                            egui::RichText::new(format!("[{pre_badge_label}]"))
+                                            egui::RichText::new(format!("[{pre_badge}]"))
                                                 .color(egui::Color32::from_rgb(245, 165, 36)),
                                         );
                                     }
-
-                                    if let Some((ago, exact_dt)) =
+                                    if let Some((ago, exact)) =
                                         core::format_release_age(&rel.published_at, &lang)
                                     {
                                         ui.label(
                                             egui::RichText::new(format!("({ago})"))
                                                 .color(egui::Color32::GRAY),
                                         )
-                                        .on_hover_text(format!(
-                                            "{released_hint_prefix}: {exact_dt}"
-                                        ));
+                                        .on_hover_text(format!("{released_hint}: {exact}"));
                                     }
                                 }
                             }
 
                             let is_this_checking =
-                                self.checking_url.as_deref() == Some(r_url.as_str());
+                                self.checking_url.as_deref() == Some(r.url.as_str());
+
                             if is_this_checking {
                                 ui.spinner();
-                            } else if ui
-                                .add_enabled(!is_busy, egui::Button::new("🔄").small())
-                                .on_hover_text(&check_one_hint)
-                                .clicked()
-                            {
-                                single_check_url = Some(r_url.clone());
-                            }
-
-                            if ui
-                                .add_enabled(!is_busy, egui::Button::new("✏").small())
-                                .on_hover_text(&edit_hint)
-                                .clicked()
-                            {
-                                edit_target = Some((r_url.clone(), r_name.clone(), r_url.clone()));
-                            }
-
-                            if ui.small_button(&del_label).clicked() {
-                                remove_url = Some(r_url.clone());
-                            }
-
-                            let (badge_text, badge_color, tooltip) = match rel_opt.as_ref() {
-                                None => (
-                                    format!("⏳ {st_pending}"),
-                                    egui::Color32::GRAY,
-                                    String::new(),
-                                ),
-                                Some(rel) => {
-                                    let st = if rel.status.is_empty() {
-                                        if rel.tag.is_empty() {
-                                            "pending"
-                                        } else {
-                                            "ok"
-                                        }
-                                    } else {
-                                        rel.status.as_str()
-                                    };
-                                    let time_suffix = if rel.checked_at.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!(" · {}", rel.checked_at)
-                                    };
-                                    match st {
-                                        "new" => (
-                                            format!("★ {st_new}{time_suffix}"),
-                                            egui::Color32::from_rgb(76, 195, 102),
-                                            String::new(),
-                                        ),
-                                        "ok" => (
-                                            format!("✓ {st_ok}{time_suffix}"),
-                                            egui::Color32::from_rgb(106, 180, 125),
-                                            String::new(),
-                                        ),
-                                        "empty" => (
-                                            format!("Ø {st_empty}{time_suffix}"),
-                                            egui::Color32::from_rgb(235, 185, 65),
-                                            rel.error.clone(),
-                                        ),
-                                        "error" => (
-                                            format!("✕ {st_error}{time_suffix}"),
-                                            egui::Color32::from_rgb(235, 87, 87),
-                                            rel.error.clone(),
-                                        ),
-                                        _ => (
-                                            format!("⏳ {st_pending}"),
-                                            egui::Color32::GRAY,
-                                            String::new(),
-                                        ),
-                                    }
+                            } else if is_hovered {
+                                if ui
+                                    .add_enabled(!any_job_running, egui::Button::new("🔄").small())
+                                    .on_hover_text(&check_one_hint)
+                                    .clicked()
+                                {
+                                    single_check_url = Some(r.url.clone());
                                 }
+                                if ui
+                                    .small_button("✏")
+                                    .on_hover_text(&edit_hint)
+                                    .clicked()
+                                {
+                                    edit_target = Some((r.url.clone(), r.name.clone()));
+                                }
+                                if ui.small_button(&del_label).clicked() {
+                                    remove_url = Some(r.url.clone());
+                                }
+                            }
+
+                            let status_code = core::effective_status(rel_opt);
+                            let checked_at =
+                                rel_opt.map(|rel| rel.checked_at.as_str()).unwrap_or("");
+                            let err_text = rel_opt.map(|rel| rel.error.as_str()).unwrap_or("");
+
+                            let (badge_text, color) = match status_code {
+                                "new" => (
+                                    format!("★ {st_new}"),
+                                    egui::Color32::from_rgb(80, 220, 120),
+                                ),
+                                "ok" => (
+                                    format!("✓ {st_ok}"),
+                                    egui::Color32::from_rgb(76, 195, 102),
+                                ),
+                                "empty" => (
+                                    format!("Ø {st_empty}"),
+                                    egui::Color32::from_rgb(235, 185, 65),
+                                ),
+                                "error" => (
+                                    format!("✕ {st_error}"),
+                                    egui::Color32::from_rgb(235, 87, 87),
+                                ),
+                                _ => (format!("⏳ {st_pending}"), egui::Color32::GRAY),
                             };
 
-                            let lbl = ui.label(egui::RichText::new(badge_text).color(badge_color));
-                            if !tooltip.is_empty() {
-                                lbl.on_hover_text(tooltip);
+                            let full_badge = if checked_at.is_empty() {
+                                badge_text
+                            } else {
+                                format!("{badge_text} · {checked_at}")
+                            };
+
+                            let lbl = ui.label(egui::RichText::new(full_badge).color(color));
+                            if !err_text.is_empty() {
+                                lbl.on_hover_text(err_text);
                             }
                         });
+
+                        let row_rect = row_resp.response.rect;
+                        let pointer_in_row = ui
+                            .input(|i| i.pointer.hover_pos())
+                            .map(|pos| row_rect.contains(pos))
+                            .unwrap_or(false);
+                        if pointer_in_row || row_resp.response.hovered() {
+                            next_hovered = Some(r.url.clone());
+                        }
                     }
 
-                    if let Some(url) = open_changelog_for {
+                    self.hovered_repo_url = next_hovered;
+
+                    if let Some(url) = open_changelog {
                         self.changelog_url = Some(url);
+                        self.state = core::load_state();
                     }
-                    if let Some(target) = edit_target {
-                        self.editing = Some(target);
+
+                    if let Some((old_u, old_n)) = edit_target {
+                        self.editing = Some((old_u.clone(), old_n, old_u));
                     }
+
                     if let Some(url) = single_check_url {
                         self.start_single(ctx, url);
                     }
+
                     if let Some(url) = remove_url {
                         let result = core::load_config().and_then(|mut c| {
                             c.repos.retain(|r| r.url != url);
@@ -989,7 +925,7 @@ fn gui() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([cfg.window_width, cfg.window_height])
-            .with_min_inner_size([560.0, 320.0])
+            .with_min_inner_size([560.0, 340.0])
             .with_icon(egui::IconData {
                 rgba: include_bytes!("../icon64.rgba").to_vec(),
                 width: 64,
