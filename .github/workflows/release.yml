@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches VERSION
+        shell: pwsh
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim()
+          if ("${{ github.ref_name }}" -ne $ver) {
+            Write-Error "Tag ${{ github.ref_name }} does not match VERSION $ver"
+            exit 1
+          }
+
+      - run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim()
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Compress-Archive -Path target/release/tracker.exe, i18n.json `
+            -DestinationPath "dist/release-tracker-$ver.zip"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
