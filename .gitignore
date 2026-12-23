@@ -1,0 +1,12 @@
+#folders
+task/
+temp/
+target/
+
+#files
+.env
+config.json
+state.json
+*.tmp
+tracker.exe
+tracker.log

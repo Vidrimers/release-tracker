@@ -1,0 +1,24 @@
+{
+  "lang": "en",
+  "mode": "window",
+  "interval_hours": 6,
+  "include_prereleases": false,
+  "check_on_start": false,
+  "close_to_tray": false,
+  "minimize_to_tray": false,
+  "token_source": "both",
+  "sort_by": "added_asc",
+  "window_width": 920.0,
+  "window_height": 520.0,
+  "logs_width": 340.0,
+  "repos": [
+    {
+      "name": "VILauncher (GitHub)",
+      "url": "https://github.com/dazacode/vilauncher"
+    },
+    {
+      "name": "VILauncher (GTA HUB)",
+      "url": "https://git.gtahub.st/github/dazacode--vilauncher"
+    }
+  ]
+}
