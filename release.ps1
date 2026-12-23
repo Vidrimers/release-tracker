@@ -89,17 +89,27 @@ $ver = (Get-Content VERSION -Raw).Trim()
 if (-not $ver) { Fail 'VERSION пуст после обновления.' }
 
 Write-Host ''
-$defMsg = "Release $ver"
-$msg = Read-Host "Сообщение коммита [$defMsg] (Enter — по умолчанию, Ctrl+C — отмена)"
-if (-not $msg) { $msg = $defMsg }
+$dirty = @(git status --porcelain 2>$null | Where-Object { $_.Trim() })
+if ($dirty.Count -eq 0) {
+    Write-Host "Коммит не нужен — рабочее дерево чистое, версия $ver уже в репозитории." -ForegroundColor Yellow
+}
+else {
+    $defMsg = "Release $ver"
+    $msg = Read-Host "Сообщение коммита [$defMsg] (Enter — по умолчанию, Ctrl+C — отмена)"
+    if (-not $msg) { $msg = $defMsg }
 
-Write-Host ''
-Write-Host 'Коммичу...' -ForegroundColor Cyan
-Invoke-Git @('add', '-A') 'git add' | Out-Null
-Invoke-Git @('commit', '-m', $msg) 'git commit' | Out-Null
+    Write-Host ''
+    Write-Host 'Коммичу...' -ForegroundColor Cyan
+    Invoke-Git @('add', '-A') 'git add' | Out-Null
+    Invoke-Git @('commit', '-m', $msg) 'git commit' | Out-Null
 
-Write-Host 'Пушу...' -ForegroundColor Cyan
-Invoke-Git @('push') 'git push' | Out-Null
+    Write-Host 'Пушу...' -ForegroundColor Cyan
+    Invoke-Git @('push') 'git push' | Out-Null
+}
+
+# Тег должен быть новым
+git rev-parse --quiet --verify "refs/tags/$ver" > $null 2>&1
+if ($LASTEXITCODE -eq 0) { Fail "Тег $ver уже существует — этот релиз, вероятно, уже опубликован." }
 
 Write-Host "Помечаю тегом $ver..." -ForegroundColor Cyan
 Invoke-Git @('tag', $ver) "git tag $ver" | Out-Null
