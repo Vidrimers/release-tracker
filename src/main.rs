@@ -157,6 +157,11 @@ enum RepoFilter {
     ErrorsOnly,
 }
 
+pub enum DownloadMsg {
+    Progress { done: u64, total: u64 },
+    Done(String, String, Result<PathBuf, String>),
+}
+
 pub struct App {
     pub cfg: core::Config,
     pub i18n: core::I18nMap,
@@ -184,8 +189,9 @@ pub struct App {
     pub mode_help_open: bool,
     pub import_buf: String,
     pub import_status: String,
-    pub download_job: Option<mpsc::Receiver<(String, String, Result<PathBuf, String>)>>,
+    pub download_job: Option<mpsc::Receiver<DownloadMsg>>,
     pub downloading_asset: Option<(String, String)>,
+    pub download_progress: Option<(u64, u64)>,
     pub last_download_status: Option<(String, String, Result<PathBuf, String>)>,
     pub hovered_repo_url: Option<String>,
     #[cfg(windows)]
@@ -240,6 +246,7 @@ impl App {
             import_status: String::new(),
             download_job: None,
             downloading_asset: None,
+            download_progress: None,
             last_download_status: None,
             hovered_repo_url: None,
             #[cfg(windows)]
@@ -548,12 +555,26 @@ impl eframe::App for App {
             self.checking_url = None;
             self.reload();
         }
-        if let Some((repo_url, fname, res)) =
-            self.download_job.as_ref().and_then(|j| j.try_recv().ok())
-        {
-            self.download_job = None;
-            self.downloading_asset = None;
-            self.last_download_status = Some((repo_url, fname, res));
+        if let Some(rx) = self.download_job.take() {
+            let mut finished = None;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    DownloadMsg::Progress { done, total } => {
+                        self.download_progress = Some((done, total));
+                    }
+                    DownloadMsg::Done(repo_url, fname, res) => {
+                        finished = Some((repo_url, fname, res));
+                        break;
+                    }
+                }
+            }
+            if let Some((repo_url, fname, res)) = finished {
+                self.downloading_asset = None;
+                self.last_download_status = Some((repo_url, fname, res));
+                self.download_progress = None;
+            } else {
+                self.download_job = Some(rx);
+            }
         }
         if self.job.is_none() && Instant::now() >= self.next {
             self.start(ctx);
@@ -636,7 +657,12 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
 
+        self.download_bottom_panel(ctx);
+
         let max_logs_w = (ctx.screen_rect().width() - 320.0).max(200.0);
+        let log_skip_marker = self.t("log_skipped_errors").to_string();
+        let log_err_marker = self.t("log_error").to_string();
+        let log_new_marker = self.t("log_new_release").to_string();
         let logs_resp = egui::SidePanel::right("logs_panel")
             .resizable(true)
             .default_width(self.cfg.logs_width)
@@ -656,11 +682,59 @@ impl eframe::App for App {
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt("logs_scroll")
-                    .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for line in &self.log {
-                            ui.label(line);
+                        // Сверху свежие: рисуем в обратном порядке.
+                        for line in self.log.iter().rev() {
+                            // Порядок важен: строка пропуска содержит «ошибк...» как подстроку.
+                            let color = if line.contains(&log_skip_marker) {
+                                Some(egui::Color32::from_rgb(245, 165, 36))
+                            } else if line.contains(&log_err_marker) {
+                                Some(egui::Color32::from_rgb(235, 87, 87))
+                            } else if line.contains(&log_new_marker) {
+                                Some(egui::Color32::from_rgb(76, 195, 102))
+                            } else {
+                                None
+                            };
+
+                            // Штамп "[дд.мм.гггг чч:мм:сс]" — бейджем с фоном,
+                            // как у версии в списке репозиториев.
+                            let stamp_msg = if line.starts_with('[') {
+                                line.split_once(']')
+                                    .map(|(head, tail)| (format!("{head}]"), tail))
+                            } else {
+                                None
+                            };
+
+                            match stamp_msg {
+                                Some((stamp, msg)) => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        egui::Frame::none()
+                                            .fill(ui.visuals().widgets.inactive.bg_fill)
+                                            .rounding(4.0)
+                                            .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(&stamp)
+                                                        .color(egui::Color32::GRAY),
+                                                );
+                                            });
+                                        ui.label(
+                                            egui::RichText::new(msg).color(
+                                                color.unwrap_or_else(|| ui.visuals().text_color()),
+                                            ),
+                                        );
+                                    });
+                                }
+                                None => match color {
+                                    Some(color) => {
+                                        ui.label(egui::RichText::new(line).color(color));
+                                    }
+                                    None => {
+                                        ui.label(line);
+                                    }
+                                },
+                            }
                         }
                     });
             });
@@ -782,7 +856,8 @@ impl eframe::App for App {
             let st_error = self.t("status_error").to_string();
             let released_hint = self.t("released_at_hint").to_string();
             let pre_badge = self.t("prerelease_badge").to_string();
-            let changelog_hint = self.t("changelog_title").to_string();
+            let open_browser_hint = self.t("open_in_browser").to_string();
+            let release_hint = self.t("open_release_hint").to_string();
             let lang = self.cfg.lang.clone();
 
             egui::ScrollArea::vertical()
@@ -802,15 +877,31 @@ impl eframe::App for App {
                         let is_hovered = self.hovered_repo_url.as_deref() == Some(r.url.as_str());
 
                         let row_resp = ui.horizontal(|ui| {
-                            ui.hyperlink_to(core::display_repo_name(&r.name, &r.url), &r.url);
+                            let globe = ui
+                                .add(
+                                    egui::Label::new(egui::RichText::new("🌐").weak())
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(&open_browser_hint);
+                            if globe.clicked() {
+                                globe.ctx.open_url(egui::OpenUrl {
+                                    url: r.url.clone(),
+                                    new_tab: false,
+                                });
+                            }
+                            ui.hyperlink_to(
+                                core::display_repo_name(&r.name, &r.url),
+                                &r.url,
+                            );
 
                             if let Some(rel) = rel_opt {
                                 if !rel.tag.is_empty() {
-                                    if ui
-                                        .link(&rel.tag)
-                                        .on_hover_text(&changelog_hint)
-                                        .clicked()
-                                    {
+                                    let tag_btn = ui.add(
+                                        egui::Button::new(format!("📦 {}", rel.tag))
+                                            .small()
+                                            .rounding(6.0),
+                                    );
+                                    if tag_btn.on_hover_text(&release_hint).clicked() {
                                         open_changelog = Some(r.url.clone());
                                         if rel.status == "new" {
                                             core::clear_new_flag(&r.url);

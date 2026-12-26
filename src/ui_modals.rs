@@ -1,4 +1,4 @@
-use crate::{core, App};
+use crate::{core, App, DownloadMsg};
 use eframe::egui;
 use std::{path::PathBuf, sync::mpsc};
 
@@ -167,6 +167,76 @@ pub fn render_release_markdown(ui: &mut egui::Ui, raw_body: &str) {
     }
 }
 
+fn download_progress_bar(ui: &mut egui::Ui, name: &str, done: u64, total: u64) {
+    let fraction = if total > 0 {
+        (done as f32 / total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let text = if total > 0 {
+        format!(
+            "{name} · {} / {} ({:.0}%)",
+            core::format_size(done),
+            core::format_size(total),
+            fraction * 100.0
+        )
+    } else {
+        format!("{name} · {}", core::format_size(done))
+    };
+    ui.add(egui::ProgressBar::new(fraction).animate(true).text(text));
+}
+
+/// Строка статуса скачивания. Возвращает true, если нажат крестик «скрыть».
+fn download_status_row(
+    ui: &mut egui::Ui,
+    fname: &str,
+    res: &Result<PathBuf, String>,
+    ok_label: &str,
+    open_folder_label: &str,
+    dismiss_hint: &str,
+) -> bool {
+    let mut dismiss = false;
+    ui.horizontal_wrapped(|ui| {
+        match res {
+            Ok(path) => {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("✓ {ok_label}: {fname}"))
+                            .color(egui::Color32::from_rgb(76, 195, 102)),
+                    )
+                    .wrap(),
+                );
+                if ui.small_button(open_folder_label).clicked() {
+                    if let Some(parent) = path.parent() {
+                        let _ = open::that(parent);
+                    }
+                }
+            }
+            Err(err) => {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("✕ {fname}: {err}"))
+                            .color(egui::Color32::from_rgb(235, 87, 87)),
+                    )
+                    .wrap(),
+                );
+            }
+        }
+        // Крестик «скрыть» — прижат к правому краю оставшегося пространства.
+        // Важно: без with_main_wrap, иначе wrap-раскладка раздувает высоту панели.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("✕")
+                .on_hover_text(dismiss_hint)
+                .clicked()
+            {
+                dismiss = true;
+            }
+        });
+    });
+    dismiss
+}
+
 impl App {
     pub fn start_download_asset(
         &mut self,
@@ -209,18 +279,81 @@ impl App {
 
         self.downloading_asset = Some((repo_url.clone(), display_name.clone()));
         self.last_download_status = None;
+        self.download_progress = None;
 
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
+        let progress_tx = tx.clone();
+        let progress_ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = match custom_target {
-                Some(path) => core::download_asset_to(&asset_url, &path),
-                None => core::download_asset(&asset_url, &asset_name),
+            let cb = |done: u64, total: u64| {
+                let _ = progress_tx.send(DownloadMsg::Progress { done, total });
+                progress_ctx.request_repaint();
             };
-            let _ = tx.send((repo_url, display_name, res));
+            let res = match custom_target {
+                Some(path) => core::download_asset_to(&asset_url, &path, &cb),
+                None => core::download_asset(&asset_url, &asset_name, &cb),
+            };
+            let _ = tx.send(DownloadMsg::Done(repo_url, display_name, res));
             ctx.request_repaint();
         });
         self.download_job = Some(rx);
+    }
+
+    /// Нижняя панель главного окна: полоса прогресса или итог скачивания.
+    /// Показывается только когда модалка описания не открыта на этот же репозиторий.
+    pub fn download_bottom_panel(&mut self, ctx: &egui::Context) {
+        let covers = |target: &str| self.changelog_url.as_deref() == Some(target);
+
+        let bar: Option<(String, u64, u64)> = match &self.downloading_asset {
+            Some((repo_url, name)) if !covers(repo_url) => {
+                let (done, total) = self.download_progress.unwrap_or((0, 0));
+                Some((name.clone(), done, total))
+            }
+            _ => None,
+        };
+        let status: Option<(String, Result<PathBuf, String>)> =
+            if bar.is_none() && self.downloading_asset.is_none() {
+                match &self.last_download_status {
+                    Some((repo_url, fname, res)) if !covers(repo_url) => {
+                        Some((fname.clone(), res.clone()))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+        if bar.is_none() && status.is_none() {
+            return;
+        }
+
+        let ok_label = self.t("downloaded_ok").to_string();
+        let open_folder_label = self.t("open_folder").to_string();
+        let dismiss_hint = self.t("dismiss_hint").to_string();
+
+        let mut dismiss = false;
+        egui::TopBottomPanel::bottom("download_bottom_bar").show(ctx, |ui| {
+            ui.add_space(4.0);
+            if let Some((name, done, total)) = bar {
+                download_progress_bar(ui, &name, done, total);
+            } else if let Some((fname, res)) = status {
+                dismiss = download_status_row(
+                    ui,
+                    &fname,
+                    &res,
+                    &ok_label,
+                    &open_folder_label,
+                    &dismiss_hint,
+                );
+            }
+            // Запас снизу: высота панели считается впритык, а у кнопок и кириллицы
+            // есть элементы, вылезающие за нижнюю границу rect.
+            ui.add_space(6.0);
+        });
+        if dismiss {
+            self.last_download_status = None;
+        }
     }
 
     fn mode_display_name<'a>(&'a self, lang: &str, mode: &str) -> &'a str {
@@ -555,10 +688,12 @@ impl App {
         let downloading_label = self.t("downloading").to_string();
         let downloaded_ok_label = self.t("downloaded_ok").to_string();
         let open_folder_label = self.t("open_folder").to_string();
+        let dismiss_hint = self.t("dismiss_hint").to_string();
         let pre_label = self.t("prerelease_badge").to_string();
         let lang = self.cfg.lang.clone();
 
         let mut pending_download: Option<(String, String)> = None;
+        let mut dismiss_status = false;
 
         egui::Window::new(win_title)
             .open(&mut open)
@@ -649,31 +784,32 @@ impl App {
                         });
                 }
 
+                if let Some((dl_url, dl_name)) = &self.downloading_asset {
+                    if dl_url == &url {
+                        let (done, total) = self.download_progress.unwrap_or((0, 0));
+                        ui.add_space(4.0);
+                        download_progress_bar(ui, dl_name, done, total);
+                    }
+                }
+
                 if let Some((status_repo_url, fname, res)) = &self.last_download_status {
                     if status_repo_url == &url {
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| match res {
-                            Ok(path) => {
-                                ui.label(
-                                    egui::RichText::new(format!("✓ {downloaded_ok_label}: {fname}"))
-                                        .color(egui::Color32::from_rgb(76, 195, 102)),
-                                );
-                                if ui.small_button(&open_folder_label).clicked() {
-                                    if let Some(parent) = path.parent() {
-                                        let _ = open::that(parent);
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                ui.label(
-                                    egui::RichText::new(format!("✕ {fname}: {err}"))
-                                        .color(egui::Color32::from_rgb(235, 87, 87)),
-                                );
-                            }
-                        });
+                        dismiss_status = download_status_row(
+                            ui,
+                            fname,
+                            res,
+                            &downloaded_ok_label,
+                            &open_folder_label,
+                            &dismiss_hint,
+                        );
                     }
                 }
             });
+
+        if dismiss_status {
+            self.last_download_status = None;
+        }
 
         if let Some((asset_url, asset_name)) = pending_download {
             self.start_download_asset(ctx, url.clone(), asset_url, asset_name);
@@ -681,7 +817,6 @@ impl App {
 
         if !open {
             self.changelog_url = None;
-            self.last_download_status = None;
         }
     }
 

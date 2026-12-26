@@ -215,7 +215,11 @@ fn unique_target_path(folder: &Path, filename: &str) -> PathBuf {
     candidate
 }
 
-fn download_stream_to(asset_url: &str, target: &Path) -> Result<PathBuf, String> {
+fn download_stream_to(
+    asset_url: &str,
+    target: &Path,
+    progress: &dyn Fn(u64, u64),
+) -> Result<PathBuf, String> {
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -239,9 +243,14 @@ fn download_stream_to(asset_url: &str, target: &Path) -> Result<PathBuf, String>
     }
 
     let resp = req.call().map_err(|e| e.to_string())?;
+    let total = resp
+        .header("content-length")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
     let mut reader = resp.into_reader();
     let mut file = fs::File::create(&tmp).map_err(|e| e.to_string())?;
     let mut buf = [0u8; 32 * 1024];
+    let mut done: u64 = 0;
     loop {
         let n = reader.read(&mut buf).map_err(|e| {
             let _ = fs::remove_file(&tmp);
@@ -254,6 +263,8 @@ fn download_stream_to(asset_url: &str, target: &Path) -> Result<PathBuf, String>
             let _ = fs::remove_file(&tmp);
             e.to_string()
         })?;
+        done += n as u64;
+        progress(done, total);
     }
     drop(file);
     if target.exists() {
@@ -266,17 +277,25 @@ fn download_stream_to(asset_url: &str, target: &Path) -> Result<PathBuf, String>
     Ok(target.to_path_buf())
 }
 
-pub fn download_asset(asset_url: &str, asset_name: &str) -> Result<PathBuf, String> {
+pub fn download_asset(
+    asset_url: &str,
+    asset_name: &str,
+    progress: &dyn Fn(u64, u64),
+) -> Result<PathBuf, String> {
     let cfg = load_config().unwrap_or_default();
     let folder = effective_download_dir(&cfg);
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let safe_name = sanitize_filename(asset_name);
     let target = unique_target_path(&folder, &safe_name);
-    download_stream_to(asset_url, &target)
+    download_stream_to(asset_url, &target, progress)
 }
 
-pub fn download_asset_to(asset_url: &str, target_path: &Path) -> Result<PathBuf, String> {
-    download_stream_to(asset_url, target_path)
+pub fn download_asset_to(
+    asset_url: &str,
+    target_path: &Path,
+    progress: &dyn Fn(u64, u64),
+) -> Result<PathBuf, String> {
+    download_stream_to(asset_url, target_path, progress)
 }
 
 pub fn format_size(bytes: u64) -> String {
