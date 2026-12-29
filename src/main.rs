@@ -101,6 +101,263 @@ fn bring_existing_window_to_front(title: &str) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn own_window_wide_title() -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    OsStr::new(&format!("Release Tracker {}", version()))
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
+}
+
+/// Есть ли и видно ли окно приложения с нашим заголовком.
+#[cfg(windows)]
+fn own_window_visible() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible};
+    let wide = own_window_wide_title();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        !hwnd.is_null() && IsWindowVisible(hwnd) != 0
+    }
+}
+
+/// Показать или спрятать окно приложения (работает и из другого процесса).
+#[cfg(windows)]
+fn set_own_window_visible(visible: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SwitchToThisWindow, SW_HIDE,
+        SW_RESTORE, SW_SHOW,
+    };
+    let wide = own_window_wide_title();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        if hwnd.is_null() {
+            return;
+        }
+        if visible {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            // SetForegroundWindow из фонового процесса часто блокируется
+            // Windows (foreground lock) — SwitchToThisWindow надёжнее поднимает окно.
+            SwitchToThisWindow(hwnd, 1);
+            SetForegroundWindow(hwnd);
+        } else {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Читает и удаляет флаг «выход из трея» (quit.pending).
+/// Достоверен 10 секунд от момента записи.
+#[cfg(windows)]
+fn consume_quit_flag() -> bool {
+    let path = core::dir().join("quit.pending");
+    let Ok(s) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let _ = std::fs::remove_file(&path);
+    let Ok(ms) = s.trim().parse::<u128>() else {
+        return false;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    now.saturating_sub(ms) < 10_000
+}
+
+#[cfg(not(windows))]
+fn own_window_visible() -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+fn set_own_window_visible(_visible: bool) {}
+
+#[cfg(not(windows))]
+fn consume_quit_flag() -> bool {
+    false
+}
+
+fn spawn_tray_process() -> Result<(), String> {
+    std::env::current_exe()
+        .and_then(|exe| Command::new(exe).arg("tray").spawn())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Тумблер «скрыть/показать» для горячей клавиши. Выполняется прямо в потоке
+/// клавиши: окно может быть скрыто, и цикл кадров может не проснуться сразу.
+fn toggle_window_from_hotkey() {
+    let cfg = core::load_config().unwrap_or_default();
+    if own_window_visible() {
+        if let Err(e) = spawn_tray_process() {
+            let i18n = core::load_i18n();
+            let msg = format!("{}: {e}", core::tr(&i18n, &cfg.lang, "err_tray"));
+            core::append_logs(std::slice::from_ref(&msg));
+        }
+        set_own_window_visible(false);
+    } else {
+        set_own_window_visible(true);
+        // В window-режиме открытому окну трей не нужен — гасим его.
+        if cfg.mode != "tray" {
+            let _ = std::net::TcpStream::connect(core::TRAY_ADDR);
+        }
+    }
+}
+
+/// Разбор «Ctrl+Shift+D» → (модификаторы RegisterHotKey, VK-код).
+#[cfg(windows)]
+fn parse_combo(s: &str) -> Option<(u32, u32)> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT};
+    let parts: Vec<&str> = s.split('+').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut mods = 0u32;
+    for p in &parts[..parts.len() - 1] {
+        match *p {
+            "Ctrl" => mods |= MOD_CONTROL,
+            "Alt" => mods |= MOD_ALT,
+            "Shift" => mods |= MOD_SHIFT,
+            _ => return None,
+        }
+    }
+    if mods == 0 {
+        return None;
+    }
+    combo_vk(parts[parts.len() - 1]).map(|vk| (mods, vk))
+}
+
+/// Имя клавиши («A», «5», «F5») → VK-код Windows.
+#[cfg(windows)]
+fn combo_vk(name: &str) -> Option<u32> {
+    let b = name.as_bytes();
+    if b.len() == 1 {
+        let c = b[0];
+        if c.is_ascii_alphabetic() {
+            return Some(c.to_ascii_uppercase() as u32);
+        }
+        if c.is_ascii_digit() {
+            return Some(c as u32);
+        }
+    }
+    if let Some(f) = name.strip_prefix('F') {
+        if let Ok(n) = f.parse::<u32>() {
+            if (1..=24).contains(&n) {
+                return Some(0x70 + n - 1);
+            }
+        }
+    }
+    None
+}
+
+/// egui Key → имя сочетания («A», «0», «F5»), если клавиша поддерживается.
+fn key_combo_name(key: eframe::egui::Key) -> Option<String> {
+    let name = format!("{key:?}");
+    if name.len() == 1 {
+        let c = name.chars().next().unwrap();
+        if c.is_ascii_alphabetic() {
+            return Some(c.to_ascii_uppercase().to_string());
+        }
+        if c.is_ascii_digit() {
+            return Some(c.to_string());
+        }
+    }
+    if let Some(d) = name.strip_prefix("Num") {
+        if d.len() == 1 {
+            let c = d.chars().next().unwrap();
+            if c.is_ascii_digit() {
+                return Some(c.to_string());
+            }
+        }
+    }
+    if let Some(f) = name.strip_prefix('F') {
+        if let Ok(n) = f.parse::<u8>() {
+            if (1..=24).contains(&n) {
+                return Some(format!("F{n}"));
+            }
+        }
+    }
+    None
+}
+
+/// Регистрирует глобальную горячую клавишу в отдельном потоке с циклом
+/// сообщений. Возвращает (id потока, handle) для остановки.
+#[cfg(windows)]
+fn start_hotkey(
+    combo: &str,
+    ctx: &eframe::egui::Context,
+    tx: &mpsc::Sender<HotkeyMsg>,
+) -> Option<(u32, std::thread::JoinHandle<()>)> {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetMessageW, PeekMessageW, MSG, PM_NOREMOVE, WM_HOTKEY,
+    };
+
+    let (mods, vk) = match parse_combo(combo) {
+        Some(x) => x,
+        None => {
+            let _ = tx.send(HotkeyMsg::Failed);
+            return None;
+        }
+    };
+    let tx = tx.clone();
+    let ctx = ctx.clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || unsafe {
+        // Очередь сообщений потока обязана существовать до PostThreadMessage.
+        let mut msg: MSG = std::mem::zeroed();
+        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+        let tid = GetCurrentThreadId();
+        if RegisterHotKey(std::ptr::null_mut(), 1, mods, vk) == 0 {
+            let _ = tx.send(HotkeyMsg::Failed);
+            let _ = ready_tx.send(None);
+            return;
+        }
+        let _ = ready_tx.send(Some(tid));
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_HOTKEY {
+                // Тумблер — сразу здесь, без ожидания кадра оконного цикла
+                // (окно может быть скрыто и не просыпаться быстро).
+                toggle_window_from_hotkey();
+                ctx.request_repaint();
+            }
+        }
+        UnregisterHotKey(std::ptr::null_mut(), 1);
+    });
+    let tid = ready_rx.recv().ok().flatten()?;
+    Some((tid, handle))
+}
+
+#[cfg(windows)]
+fn stop_hotkey_thread(tid: u32, handle: std::thread::JoinHandle<()>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+    unsafe {
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+    }
+    let _ = handle.join();
+}
+
+#[cfg(not(windows))]
+fn stop_hotkey_thread(_tid: u32, _handle: std::thread::JoinHandle<()>) {}
+
+#[cfg(not(windows))]
+fn start_hotkey(
+    _combo: &str,
+    _ctx: &eframe::egui::Context,
+    _tx: &mpsc::Sender<HotkeyMsg>,
+) -> Option<(u32, std::thread::JoinHandle<()>)> {
+    None
+}
+
 fn apply(c: &core::Config, i18n: &core::I18nMap) -> Result<(), String> {
     if !cfg!(windows) {
         return Ok(());
@@ -162,6 +419,10 @@ pub enum DownloadMsg {
     Done(String, String, Result<PathBuf, String>),
 }
 
+pub enum HotkeyMsg {
+    Failed,
+}
+
 pub struct App {
     pub cfg: core::Config,
     pub i18n: core::I18nMap,
@@ -179,7 +440,6 @@ pub struct App {
     pub github: String,
     pub gitlab: String,
     pub loaded: Instant,
-    pub hidden: bool,
     pub last_win_size: [f32; 2],
     pub last_logs_width: f32,
     pub layout_dirty_since: Option<Instant>,
@@ -193,13 +453,20 @@ pub struct App {
     pub downloading_asset: Option<(String, String)>,
     pub download_progress: Option<(u64, u64)>,
     pub last_download_status: Option<(String, String, Result<PathBuf, String>)>,
+    pub hotkey_rx: mpsc::Receiver<HotkeyMsg>,
+    pub hotkey_tx: mpsc::Sender<HotkeyMsg>,
+    pub hotkey_task: Option<(u32, std::thread::JoinHandle<()>)>,
+    pub hotkey_registered: Option<String>,
+    pub hotkey_recording: bool,
+    pub token_help_open: bool,
+    pub settings_was_open: bool,
     pub hovered_repo_url: Option<String>,
     #[cfg(windows)]
     pub icon_applied: bool,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: eframe::egui::Context) -> Self {
         let i18n = core::load_i18n();
         let (cfg, init_err) = match core::load_config() {
             Ok(c) => (c, None),
@@ -217,6 +484,13 @@ impl App {
         let win_w = cfg.window_width;
         let win_h = cfg.window_height;
         let logs_w = cfg.logs_width;
+        let (hotkey_tx, hotkey_rx) = mpsc::channel();
+        let hide_hotkey = cfg.hide_hotkey.clone();
+        #[cfg(windows)]
+        let hotkey_task = start_hotkey(&hide_hotkey, &ctx, &hotkey_tx);
+        #[cfg(not(windows))]
+        let hotkey_task: Option<(u32, std::thread::JoinHandle<()>)> = None;
+        let hotkey_registered = hotkey_task.as_ref().map(|_| hide_hotkey);
         Self {
             next: Instant::now() + Duration::from_secs(delay),
             cfg,
@@ -234,7 +508,6 @@ impl App {
             github: String::new(),
             gitlab: String::new(),
             loaded: Instant::now(),
-            hidden: false,
             last_win_size: [win_w, win_h],
             last_logs_width: logs_w,
             layout_dirty_since: None,
@@ -248,6 +521,13 @@ impl App {
             downloading_asset: None,
             download_progress: None,
             last_download_status: None,
+            hotkey_rx,
+            hotkey_tx,
+            hotkey_task,
+            hotkey_registered,
+            hotkey_recording: false,
+            token_help_open: false,
+            settings_was_open: false,
             hovered_repo_url: None,
             #[cfg(windows)]
             icon_applied: false,
@@ -266,6 +546,27 @@ impl App {
     pub fn push_info_log(&mut self, msg: String) {
         core::append_logs(std::slice::from_ref(&msg));
         self.log = core::load_logs();
+    }
+
+    /// Останавливает текущую регистрацию горячей клавиши (если была).
+    fn stop_hotkey_now(&mut self) {
+        if let Some((tid, handle)) = self.hotkey_task.take() {
+            stop_hotkey_thread(tid, handle);
+        }
+        self.hotkey_registered = None;
+    }
+
+    /// Приводит регистрацию горячей клавиши к указанному сочетанию
+    /// (идемпотентно: при совпадении — no-op).
+    fn sync_hotkey(&mut self, combo: &str, ctx: &eframe::egui::Context) {
+        if self.hotkey_registered.as_deref() == Some(combo) && self.hotkey_task.is_some() {
+            return;
+        }
+        self.stop_hotkey_now();
+        if let Some(task) = start_hotkey(combo, ctx, &self.hotkey_tx) {
+            self.hotkey_task = Some(task);
+            self.hotkey_registered = Some(combo.to_string());
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -310,6 +611,7 @@ impl App {
         c.check_on_start = draft.check_on_start;
         c.include_prereleases = draft.include_prereleases;
         c.skip_error_repos = draft.skip_error_repos;
+        c.hide_hotkey = draft.hide_hotkey.clone();
         c.close_to_tray = draft.close_to_tray;
         c.minimize_to_tray = draft.minimize_to_tray;
         c.clear_logs_on_exit = draft.clear_logs_on_exit;
@@ -346,7 +648,7 @@ impl App {
     }
 
     fn window_buttons(&mut self, ctx: &egui::Context) {
-        if !cfg!(windows) || self.hidden {
+        if !cfg!(windows) {
             return;
         }
         let (close, minimized) = ctx.input(|i| {
@@ -355,28 +657,44 @@ impl App {
                 i.viewport().minimized == Some(true),
             )
         });
+        // Флаг «выход из трея»: закрываемся насовсем, минуя уход в трей.
+        let quit_pending = close && consume_quit_flag();
         if close {
             self.flush_layout_if_needed(true);
             if self.cfg.clear_logs_on_exit && !self.cfg.close_to_tray {
                 core::clear_logs();
             }
         }
-        let by_close = close && self.cfg.close_to_tray;
-        let by_minimize = minimized && self.cfg.minimize_to_tray;
-        if !by_close && !by_minimize {
+        // Скрытое окно обрабатывает только запрос настоящего закрытия.
+        if !own_window_visible() && !quit_pending {
             return;
         }
-        match std::env::current_exe().and_then(|exe| Command::new(exe).arg("tray").spawn()) {
-            Ok(_) => {
-                self.hidden = true;
-                if by_minimize {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        let by_close = close && self.cfg.close_to_tray && !quit_pending;
+        let by_minimize = minimized && self.cfg.minimize_to_tray && !quit_pending;
+        if !by_close && !by_minimize {
+            if close && !quit_pending {
+                if self.cfg.mode != "tray" {
+                    // Финальное закрытие в window-режиме: гасим и трей, если он остался.
+                    let _ = std::net::TcpStream::connect(core::TRAY_ADDR);
+                } else {
+                    // Режим tray: крестик прячет окно, приложение живёт в фоне.
+                    let _ = spawn_tray_process();
+                    set_own_window_visible(false);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
             }
-            Err(e) => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.push_info_log(format!("{}: {e}", self.t("err_tray")));
-            }
+            return;
+        }
+        // Уход в трей (крестик с «в трей» или минус): иконка + скрытие окна.
+        // Процесс остаётся живым — на нём держится горячая клавиша.
+        if let Err(e) = spawn_tray_process() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.push_info_log(format!("{}: {e}", self.t("err_tray")));
+            return;
+        }
+        set_own_window_visible(false);
+        if by_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
     }
 
@@ -576,6 +894,10 @@ impl eframe::App for App {
                 self.download_job = Some(rx);
             }
         }
+        while let Ok(HotkeyMsg::Failed) = self.hotkey_rx.try_recv() {
+            let m = self.t("hotkey_register_failed").to_string();
+            self.push_info_log(m);
+        }
         if self.job.is_none() && Instant::now() >= self.next {
             self.start(ctx);
         }
@@ -587,6 +909,7 @@ impl eframe::App for App {
 
         self.settings(ctx);
         self.mode_help_window(ctx);
+        self.token_help_window(ctx);
         self.edit_window(ctx);
         self.changelog_window(ctx);
         self.import_export_window(ctx);
@@ -708,7 +1031,12 @@ impl eframe::App for App {
 
                             match stamp_msg {
                                 Some((stamp, msg)) => {
-                                    ui.horizontal_wrapped(|ui| {
+                                    // Обычный horizontal + явный .wrap(): без него
+                                    // egui по умолчанию даёт Extend (нет переноса) в
+                                    // горизонтальной раскладке — текст занимал бы
+                                    // натуральную ширину, и строка «бейдж + текст»
+                                    // растягивала панель под контент.
+                                    ui.horizontal(|ui| {
                                         egui::Frame::none()
                                             .fill(ui.visuals().widgets.inactive.bg_fill)
                                             .rounding(4.0)
@@ -719,10 +1047,15 @@ impl eframe::App for App {
                                                         .color(egui::Color32::GRAY),
                                                 );
                                             });
-                                        ui.label(
-                                            egui::RichText::new(msg).color(
-                                                color.unwrap_or_else(|| ui.visuals().text_color()),
-                                            ),
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(msg).color(
+                                                    color.unwrap_or_else(|| {
+                                                        ui.visuals().text_color()
+                                                    }),
+                                                ),
+                                            )
+                                            .wrap(),
                                         );
                                     });
                                 }
@@ -1027,16 +1360,22 @@ impl eframe::App for App {
     }
 }
 
-fn gui() -> Result<(), String> {
+fn gui(hidden: bool) -> Result<(), String> {
     let title = format!("Release Tracker {}", version());
+    let cfg = core::load_config().unwrap_or_default();
     #[cfg(windows)]
     if bring_existing_window_to_front(&title) {
+        // Окно уже есть (возможно, скрыто) — показали его. В window-режиме
+        // значок в трее живёт только пока приложение скрыто.
+        if cfg.mode != "tray" {
+            let _ = std::net::TcpStream::connect(core::TRAY_ADDR);
+        }
         return Ok(());
     }
 
-    let cfg = core::load_config().unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_visible(!hidden)
             .with_inner_size([cfg.window_width, cfg.window_height])
             .with_min_inner_size([560.0, 340.0])
             .with_icon(egui::IconData {
@@ -1051,7 +1390,7 @@ fn gui() -> Result<(), String> {
         options,
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
-            Ok(Box::new(App::new()))
+            Ok(Box::new(App::new(cc.egui_ctx.clone())))
         }),
     )
     .map_err(|e| e.to_string())
@@ -1068,13 +1407,14 @@ fn main() {
         }
         ["add", name, url] => core::add(name, url),
         ["apply"] => core::load_config().and_then(|c| apply(&c, &i18n)),
-        ["gui"] => gui(),
+        ["gui"] => gui(false),
+        ["gui", "hidden"] => gui(true),
         #[cfg(windows)]
         ["tray"] => tray::run(false),
         _ => match core::load_config() {
             #[cfg(windows)]
             Ok(c) if c.mode == "tray" => tray::run(true),
-            _ => gui(),
+            _ => gui(false),
         },
     };
     if result.is_err() {

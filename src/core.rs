@@ -18,6 +18,7 @@ pub struct Config {
     pub interval_hours: u64,
     pub include_prereleases: bool,
     pub skip_error_repos: bool,
+    pub hide_hotkey: String,
     pub check_on_start: bool,
     pub close_to_tray: bool,
     pub minimize_to_tray: bool,
@@ -41,6 +42,7 @@ impl Default for Config {
             interval_hours: 6,
             include_prereleases: false,
             skip_error_repos: false,
+            hide_hotkey: "Ctrl+D".into(),
             check_on_start: false,
             close_to_tray: false,
             minimize_to_tray: false,
@@ -97,6 +99,10 @@ pub struct Release {
 
 pub type State = BTreeMap<String, Release>;
 pub type I18nMap = HashMap<String, HashMap<String, String>>;
+
+/// Адрес локального сервера трея: защита от двойного запуска
+/// и канал команды «завершиться» от окна к трей-процессу.
+pub const TRAY_ADDR: &str = "127.0.0.1:47653";
 
 const EMBEDDED_I18N: &str = include_str!("../i18n.json");
 const MAX_LOG_LINES: usize = 300;

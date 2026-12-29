@@ -9,4 +9,4 @@ config.json
 state.json
 *.tmp
 tracker.exe
-tracker.log
+tracker.logquit.pending

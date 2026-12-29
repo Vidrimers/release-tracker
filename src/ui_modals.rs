@@ -1,4 +1,4 @@
-use crate::{core, App, DownloadMsg};
+use crate::{core, key_combo_name, App, DownloadMsg};
 use eframe::egui;
 use std::{path::PathBuf, sync::mpsc};
 
@@ -374,8 +374,17 @@ impl App {
 
     pub fn settings(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.draft.take() else {
+            if self.settings_was_open {
+                // Настройки закрыты: запись отменяется, горячая клавиша
+                // возвращается к значению из конфига.
+                self.settings_was_open = false;
+                self.hotkey_recording = false;
+                let combo = self.cfg.hide_hotkey.clone();
+                self.sync_hotkey(&combo, ctx);
+            }
             return;
         };
+        self.settings_was_open = true;
         let (mut open, mut save) = (true, false);
         let win_title = core::tr(&self.i18n, &d.lang, "settings");
         let mut token_err: Option<String> = None;
@@ -463,6 +472,61 @@ impl App {
                     core::tr(&self.i18n, &d.lang, "clear_logs_on_exit"),
                 );
 
+                let hk_label = core::tr(&self.i18n, &d.lang, "hide_hotkey").to_string();
+                ui.horizontal(|ui| {
+                    ui.label(hk_label);
+                    if self.hotkey_recording {
+                        let rec = core::tr(&self.i18n, &d.lang, "hotkey_recording");
+                        ui.label(
+                            egui::RichText::new(rec).color(egui::Color32::from_rgb(245, 165, 36)),
+                        );
+                    } else if ui.button(&d.hide_hotkey).clicked() {
+                        self.stop_hotkey_now();
+                        self.hotkey_recording = true;
+                    }
+                });
+                if self.hotkey_recording {
+                    let captured = ctx.input(|i| {
+                        for ev in &i.events {
+                            if let egui::Event::Key {
+                                key,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } = ev
+                            {
+                                let Some(name) = key_combo_name(*key) else {
+                                    continue;
+                                };
+                                if !(modifiers.ctrl || modifiers.alt || modifiers.shift) {
+                                    continue;
+                                }
+                                let mut parts: Vec<&str> = Vec::new();
+                                if modifiers.ctrl {
+                                    parts.push("Ctrl");
+                                }
+                                if modifiers.alt {
+                                    parts.push("Alt");
+                                }
+                                if modifiers.shift {
+                                    parts.push("Shift");
+                                }
+                                parts.push(name.as_str());
+                                return Some(parts.join("+"));
+                            }
+                        }
+                        None
+                    });
+                    if let Some(combo) = captured {
+                        d.hide_hotkey = combo;
+                        self.hotkey_recording = false;
+                    } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.hotkey_recording = false;
+                        let combo = self.cfg.hide_hotkey.clone();
+                        self.sync_hotkey(&combo, ctx);
+                    }
+                }
+
                 ui.separator();
                 ui.checkbox(
                     &mut d.ask_download_dir,
@@ -504,13 +568,19 @@ impl App {
                         self.token_source_display_name(&d.lang, "system").to_string(),
                     ),
                 ];
-                egui::ComboBox::from_label(core::tr(&self.i18n, &d.lang, "token_source"))
-                    .selected_text(tok_selected)
-                    .show_ui(ui, |ui| {
-                        for (val, text) in &tok_opts {
-                            ui.selectable_value(&mut d.token_source, (*val).to_string(), text);
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_label(core::tr(&self.i18n, &d.lang, "token_source"))
+                        .selected_text(tok_selected)
+                        .show_ui(ui, |ui| {
+                            for (val, text) in &tok_opts {
+                                ui.selectable_value(&mut d.token_source, (*val).to_string(), text);
+                            }
+                        });
+                    let th = core::tr(&self.i18n, &d.lang, "token_help_hint");
+                    if ui.small_button("?").on_hover_text(th).clicked() {
+                        self.token_help_open = true;
+                    }
+                });
 
                 let rm_label = core::tr(&self.i18n, &d.lang, "remove_env");
                 let set_hint = core::tr(&self.i18n, &d.lang, "token_set");
@@ -566,6 +636,8 @@ impl App {
                 Ok(()) => self.push_info_log(self.t("settings_saved").into()),
                 Err(e) => self.push_info_log(e),
             }
+            let combo = self.cfg.hide_hotkey.clone();
+            self.sync_hotkey(&combo, ctx);
         } else if open {
             self.draft = Some(d);
         }
@@ -604,6 +676,42 @@ impl App {
 
         if !open {
             self.mode_help_open = false;
+        }
+    }
+
+    pub fn token_help_window(&mut self, ctx: &egui::Context) {
+        if !self.token_help_open {
+            return;
+        }
+        let mut open = true;
+        let title = self.t("token_help_title").to_string();
+        let body = self.t("token_help_body").to_string();
+
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .max_width(460.0)
+            .show(ctx, |ui| {
+                ui.set_max_width(440.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for block in body.split("\n\n") {
+                    for (idx, line) in block.lines().enumerate() {
+                        if idx == 0 {
+                            ui.label(egui::RichText::new(line).strong().size(14.5));
+                        } else {
+                            ui.horizontal_top(|ui| {
+                                ui.add_space(6.0);
+                                ui.add(egui::Label::new(line).wrap());
+                            });
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+
+        if !open {
+            self.token_help_open = false;
         }
     }
 
